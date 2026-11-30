@@ -1,7 +1,7 @@
 <!-- =========================================================================
-     ВЕРСИЯ: FIX v4.2 (Автоподключение Web App URL LIFE NITROXATA 2026,
-     автосинхронизация при запуске, защита от конкурентной записи LockService,
-     строгая проверка JSON-ответа от Apps Script и поддержка запятых в суммах)
+     ВЕРСИЯ: v4.3 (Удаление записей по уникальному ID из приложения с полной
+     синхронизацией в Google Таблице LIFE NITROXATA 2026, защита от повторного
+     списания/удаления и пересчет формул)
      ========================================================================= -->
 <!DOCTYPE html>
 <html lang="ru" class="dark">
@@ -1070,7 +1070,9 @@ const APP_CATEGORIES = ${catNamesJson};
 
 function doPost(e) {
   const lock = LockService.getScriptLock();
-  lock.tryLock(10000);
+  if (!lock.tryLock(15000)) {
+    return jsonResponse({ ok: false, error: 'Сервер занят, повторите через пару секунд' });
+  }
   try {
     const rawBody = (e && e.postData && e.postData.contents) ? e.postData.contents : '{}';
     const data = JSON.parse(rawBody);
@@ -1088,6 +1090,96 @@ function doPost(e) {
       return jsonResponse({ ok: false, error: 'Эта таблица только за 2026 год (выбран ' + data.year + ')' });
     }
 
+    const props = PropertiesService.getDocumentProperties();
+
+    // --- УДАЛЕНИЕ ЗАПИСИ ПО УНИКАЛЬНОМУ ID ---
+    if (data.action === 'delete') {
+      const opId = String(data.id || '').trim();
+      if (opId && props.getProperty('del_' + opId)) {
+        return jsonResponse({ ok: true, alreadyDeleted: true, id: opId });
+      }
+
+      let record = null;
+      if (opId) {
+        const savedRaw = props.getProperty('op_' + opId);
+        if (savedRaw) {
+          try { record = JSON.parse(savedRaw); } catch (_) { record = null; }
+        }
+      }
+      if (!record) {
+        record = {
+          month: String(data.month || 'Декабрь').trim(),
+          day: Number(data.day || 1),
+          type: String(data.type || 'expense').trim(),
+          category: cleanHeaderLabel(data.category || 'Прочее'),
+          amount: parseNumericCell(data.amount),
+          note: String(data.note || '').trim(),
+          parkingNote: String(data.parkingNote || '').trim()
+        };
+      }
+
+      const monthName = String(record.month || 'Декабрь').trim();
+      const sheet = ss.getSheetByName(monthName);
+      if (!sheet) {
+        return jsonResponse({ ok: false, error: 'Лист не найден: ' + monthName });
+      }
+
+      const day = Number(record.day || 1);
+      const targetRow = findDayRow(sheet, day);
+      const amount = parseNumericCell(record.amount);
+      let remainingVal = 0;
+
+      if (record.type === 'income') {
+        const incCol = findHeaderCol(sheet, 'Доход') || 19;
+        const incCell = sheet.getRange(targetRow, incCol);
+        const curInc = parseNumericCell(incCell.getValue());
+        remainingVal = Math.max(0, Math.round((curInc - amount) * 100) / 100);
+        if (remainingVal <= 0) incCell.clearContent();
+        else incCell.setValue(remainingVal);
+
+        if (record.note) {
+          const noteCol = findHeaderCol(sheet, '*') || (incCol + 1);
+          removeCellText(sheet.getRange(targetRow, noteCol), record.note);
+        }
+      } else {
+        const catName = cleanHeaderLabel(record.category || 'Прочее');
+        const catCol = findHeaderCol(sheet, catName);
+        if (catCol > 0) {
+          const catCell = sheet.getRange(targetRow, catCol);
+          const curVal = parseNumericCell(catCell.getValue());
+          remainingVal = Math.max(0, Math.round((curVal - amount) * 100) / 100);
+          if (remainingVal <= 0) catCell.clearContent();
+          else catCell.setValue(remainingVal);
+        }
+
+        if (record.note) {
+          const remCol = findHeaderCol(sheet, 'Примечания') || 17;
+          removeCellText(sheet.getRange(targetRow, remCol), record.note);
+        }
+      }
+
+      if (record.parkingNote) {
+        const parkCol = findHeaderCol(sheet, 'Заметки/ Стоянки') || 18;
+        removeCellText(sheet.getRange(targetRow, parkCol), record.parkingNote);
+      }
+
+      recalcSheetFormulas(sheet);
+      SpreadsheetApp.flush();
+
+      if (opId) {
+        props.deleteProperty('op_' + opId);
+        props.setProperty('del_' + opId, '1');
+      }
+
+      return jsonResponse({ ok: true, deleted: true, id: opId, month: monthName, day: day, remaining: remainingVal });
+    }
+
+    // --- ДОБАВЛЕНИЕ ЗАПИСИ ---
+    const opId = String(data.id || '').trim();
+    if (opId && props.getProperty('op_' + opId)) {
+      return jsonResponse({ ok: true, duplicate: true, id: opId });
+    }
+
     const monthName = String(data.month || 'Декабрь').trim();
     const sheet = ss.getSheetByName(monthName);
     if (!sheet) {
@@ -1097,38 +1189,54 @@ function doPost(e) {
     const day = Number(data.day || 1);
     const targetRow = findDayRow(sheet, day);
     const amount = parseNumericCell(data.amount);
+    const entryType = String(data.type || 'expense').trim();
+    const catName = cleanHeaderLabel(data.category || 'Прочее');
+    const noteText = String(data.note || '').trim();
+    const parkingText = String(data.parkingNote || '').trim();
 
-    if (data.type === 'income') {
+    if (entryType === 'income') {
       const incCol = findHeaderCol(sheet, 'Доход') || 19;
       const incCell = sheet.getRange(targetRow, incCol);
       const curInc = parseNumericCell(incCell.getValue());
       incCell.setValue(Math.round((curInc + amount) * 100) / 100);
 
-      if (data.note) {
+      if (noteText) {
         const noteCol = findHeaderCol(sheet, '*') || (incCol + 1);
-        appendCellText(sheet.getRange(targetRow, noteCol), data.note);
+        appendCellText(sheet.getRange(targetRow, noteCol), noteText);
       }
     } else {
-      const catName = String(data.category || 'Прочее').trim();
       const catCol = ensureCategoryColumn(sheet, catName);
       const catCell = sheet.getRange(targetRow, catCol);
       const curVal = parseNumericCell(catCell.getValue());
       catCell.setValue(Math.round((curVal + amount) * 100) / 100);
 
-      if (data.note) {
-        const remCol = findHeaderCol(sheet, 'Примечания');
-        if (remCol) appendCellText(sheet.getRange(targetRow, remCol), data.note);
+      if (noteText) {
+        const remCol = findHeaderCol(sheet, 'Примечания') || 17;
+        appendCellText(sheet.getRange(targetRow, remCol), noteText);
       }
     }
 
-    if (data.parkingNote) {
-      const parkCol = findHeaderCol(sheet, 'Заметки/ Стоянки');
-      if (parkCol) appendCellText(sheet.getRange(targetRow, parkCol), data.parkingNote);
+    if (parkingText) {
+      const parkCol = findHeaderCol(sheet, 'Заметки/ Стоянки') || 18;
+      appendCellText(sheet.getRange(targetRow, parkCol), parkingText);
     }
 
     recalcSheetFormulas(sheet);
     SpreadsheetApp.flush();
-    return jsonResponse({ ok: true, month: monthName, day: day, row: targetRow, added: amount });
+
+    if (opId) {
+      props.setProperty('op_' + opId, JSON.stringify({
+        month: monthName,
+        day: day,
+        type: entryType,
+        category: catName,
+        amount: amount,
+        note: noteText,
+        parkingNote: parkingText
+      }));
+    }
+
+    return jsonResponse({ ok: true, id: opId, month: monthName, day: day, row: targetRow, added: amount });
   } catch (err) {
     return jsonResponse({ ok: false, error: err.message });
   } finally {
@@ -1150,13 +1258,13 @@ function doGet(e) {
       const lastCol = Math.max(sheet.getLastColumn(), 20);
       const lastRow = Math.min(sheet.getLastRow(), 40);
       const values = sheet.getRange(1, 1, lastRow, lastCol).getValues();
-      const headers = values[0].map(function (h) { return String(h || '').trim(); });
+      const headers = values[0].map(function (h) { return cleanHeaderLabel(h); });
 
-      const remIdx = headers.indexOf('Примечания');
-      const parkIdx = headers.indexOf('Заметки/ Стоянки');
-      const incIdx = headers.indexOf('Доход');
-      const incNoteIdx = headers.indexOf('*');
-      const tratyIdx = headers.indexOf('Траты');
+      const remIdx = findHeaderIdx(headers, 'Примечания');
+      const parkIdx = findHeaderIdx(headers, 'Заметки/ Стоянки');
+      const incIdx = findHeaderIdx(headers, 'Доход');
+      const incNoteIdx = findHeaderIdx(headers, '*');
+      const tratyIdx = findHeaderIdx(headers, 'Траты');
       const maxCatIdx = tratyIdx > 1 ? tratyIdx - 1 : 14;
 
       const days = {};
@@ -1167,7 +1275,9 @@ function doGet(e) {
           const cats = {};
           for (let c = 1; c <= maxCatIdx; c++) {
             const hName = headers[c];
-            if (hName) cats[hName] = parseNumericCell(row[c]);
+            if (hName) {
+              cats[hName] = Math.round(((cats[hName] || 0) + parseNumericCell(row[c])) * 100) / 100;
+            }
           }
           days[dayNum] = {
             cats: cats,
@@ -1187,9 +1297,22 @@ function doGet(e) {
   }
 }
 
+function cleanHeaderLabel(val) {
+  return String(val || '')
+    .replace(/\\u00A0/g, ' ')
+    .replace(/\\s+/g, ' ')
+    .trim();
+}
+
+function normalizeHeaderKey(val) {
+  return cleanHeaderLabel(val)
+    .replace(/\\s*\\/\\s*/g, '/ ')
+    .toLowerCase();
+}
+
 function parseNumericCell(val) {
   if (typeof val === 'number') return isNaN(val) ? 0 : val;
-  const s = String(val || '').trim().replace(/\\s+/g, '').replace(',', '.');
+  const s = String(val || '').trim().replace(/\\u00A0/g, '').replace(/\\s+/g, '').replace(',', '.');
   if (!s) return 0;
   if (/^[0-9.+\\-]+$/.test(s) && s.indexOf('+') > 0) {
     return s.split('+').reduce(function (acc, part) { return acc + (parseFloat(part) || 0); }, 0);
@@ -1198,25 +1321,45 @@ function parseNumericCell(val) {
   return isNaN(n) ? 0 : n;
 }
 
-function findHeaderCol(sheet, headerName) {
+function findHeaderIdx(headers, targetName) {
+  const targetKey = normalizeHeaderKey(targetName);
+  for (let i = 0; i < headers.length; i++) {
+    if (normalizeHeaderKey(headers[i]) === targetKey) return i;
+  }
+  return -1;
+}
+
+function findHeaderCol(sheet, targetName) {
   const lastCol = Math.max(sheet.getLastColumn(), 20);
   const headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
-  for (let i = 0; i < headers.length; i++) {
-    if (String(headers[i] || '').trim() === headerName) return i + 1;
-  }
-  return 0;
+  const idx = findHeaderIdx(headers, targetName);
+  return idx >= 0 ? idx + 1 : 0;
 }
 
 function ensureCategoryColumn(sheet, catName) {
-  const existing = findHeaderCol(sheet, catName);
+  const cleanName = cleanHeaderLabel(catName);
+  const existing = findHeaderCol(sheet, cleanName);
   if (existing > 0) return existing;
 
   const tratyCol = findHeaderCol(sheet, 'Траты') || 16;
+  const headers = sheet.getRange(1, 1, 1, tratyCol - 1).getValues()[0];
+  for (let c = 1; c < headers.length; c++) {
+    if (!cleanHeaderLabel(headers[c])) {
+      const emptyHeaderCell = sheet.getRange(1, c + 1);
+      emptyHeaderCell.setValue(cleanName);
+      emptyHeaderCell.setFontWeight('bold');
+      sheet.getRange(2, c + 1, 31, 1).setNumberFormat('0.00');
+      SpreadsheetApp.flush();
+      return c + 1;
+    }
+  }
+
   sheet.insertColumnBefore(tratyCol);
   const headerCell = sheet.getRange(1, tratyCol);
-  headerCell.setValue(catName);
+  headerCell.setValue(cleanName);
   headerCell.setFontWeight('bold');
   sheet.getRange(2, tratyCol, 31, 1).setNumberFormat('0.00');
+  SpreadsheetApp.flush();
   return tratyCol;
 }
 
@@ -1270,8 +1413,30 @@ function findTotalRow(sheet) {
 }
 
 function appendCellText(cell, text) {
+  const cleanText = String(text || '').trim();
+  if (!cleanText) return;
   const existing = String(cell.getValue() || '').trim();
-  cell.setValue(existing ? existing + '; ' + text : text);
+  cell.setValue(existing ? existing + '; ' + cleanText : cleanText);
+}
+
+function removeCellText(cell, textToRemove) {
+  const target = String(textToRemove || '').trim();
+  if (!target) return;
+  const existing = String(cell.getValue() || '').trim();
+  if (!existing) return;
+
+  const parts = existing.split(/\\s*;\\s*/);
+  let removed = false;
+  const filtered = [];
+  for (let i = 0; i < parts.length; i++) {
+    if (!removed && parts[i].trim() === target) {
+      removed = true;
+    } else if (parts[i].trim()) {
+      filtered.push(parts[i].trim());
+    }
+  }
+  if (filtered.length === 0) cell.clearContent();
+  else cell.setValue(filtered.join('; '));
 }
 
 function jsonResponse(obj) {
@@ -1398,6 +1563,178 @@ function jsonResponse(obj) {
         }
       }
 
+      function removeNoteSegment(existingText, segmentToRemove) {
+        const target = String(segmentToRemove || '').trim();
+        const existing = String(existingText || '').trim();
+        if (!target || !existing) return existing;
+        const parts = existing.split(/\s*;\s*/);
+        let removed = false;
+        const kept = [];
+        for (let i = 0; i < parts.length; i++) {
+          const item = parts[i].trim();
+          if (!removed && item === target) {
+            removed = true;
+          } else if (item) {
+            kept.push(item);
+          }
+        }
+        return kept.join('; ');
+      }
+
+      async function deleteOperationById(opId) {
+        const opIdx = state.recentOps.findIndex((x) => x.id === opId);
+        if (opIdx === -1) return;
+        const op = state.recentOps[opIdx];
+
+        // 1. Откатываем сумму и заметки в локальном кэше
+        const yr = op.year || state.activeYear;
+        if (state.ledgersByYear[yr] && state.ledgersByYear[yr][op.month] && state.ledgersByYear[yr][op.month][op.day]) {
+          const cell = state.ledgersByYear[yr][op.month][op.day];
+          if (op.type === 'income') {
+            cell.income = Math.max(0, Number(((cell.income || 0) - Number(op.amount)).toFixed(2)));
+            if (op.note) cell.incomeNote = removeNoteSegment(cell.incomeNote, op.note);
+          } else {
+            const cur = Number(cell.cats[op.category]) || 0;
+            cell.cats[op.category] = Math.max(0, Number((cur - Number(op.amount)).toFixed(2)));
+            if (op.note) cell.note = removeNoteSegment(cell.note, op.note);
+          }
+          if (op.parkingNote) cell.parking = removeNoteSegment(cell.parking, op.parkingNote);
+        }
+
+        state.recentOps.splice(opIdx, 1);
+
+        // Если операция еще лежала в очереди (не ушла в таблицу) - просто убираем из очереди
+        const qIdx = state.queue.findIndex((x) => x.id === opId && x.action !== 'delete');
+        const wasQueuedUnsent = qIdx !== -1;
+        if (wasQueuedUnsent) {
+          state.queue.splice(qIdx, 1);
+        }
+
+        saveJson(STORAGE_KEYS.LEDGER_BY_YEAR, state.ledgersByYear);
+        saveJson(STORAGE_KEYS.RECENT_OPS, state.recentOps);
+        saveJson(STORAGE_KEYS.QUEUE, state.queue);
+
+        renderMonthPills();
+        renderInputSummary();
+        renderRecentOps();
+        renderMonthTab();
+        renderAnalyticsTab();
+        updateSyncIndicators();
+
+        if (wasQueuedUnsent) {
+          showToast(`Запись (${Number(op.amount).toFixed(2)} €) удалена`, 'info');
+          return;
+        }
+
+        const hasUrl = Boolean((state.settings.webhookUrl || '').trim());
+        if (!hasUrl) {
+          showToast(`Запись (${Number(op.amount).toFixed(2)} €) удалена локально`, 'info');
+          return;
+        }
+
+        const deletePayload = {
+          action: 'delete',
+          id: op.id,
+          year: yr,
+          month: op.month,
+          day: op.day,
+          type: op.type,
+          category: op.category,
+          amount: Number(op.amount),
+          note: op.note || '',
+          parkingNote: op.parkingNote || ''
+        };
+
+        const res = await postOperationToSheet(deletePayload);
+        if (res.ok) {
+          updateSyncIndicators();
+          showToast(`Удалено из таблицы: ${Number(op.amount).toFixed(2)} € (${op.month}, д.${op.day})`, 'success');
+        } else {
+          state.queue.push(deletePayload);
+          saveJson(STORAGE_KEYS.QUEUE, state.queue);
+          updateSyncIndicators();
+          showToast(`Удаление добавлено в очередь (${res.reason})`, 'warn');
+        }
+      }
+
+      async function deleteCategoryDayCell(monthName, dayNum, catName, amount) {
+        const yr = state.activeYear;
+        const yrLedger = getCurrentYearLedger();
+        const cell = yrLedger[monthName] && yrLedger[monthName][dayNum];
+        if (!cell) return;
+
+        // Удаляем связанные записи из recentOps за этот день и категорию, если они есть
+        state.recentOps = state.recentOps.filter(
+          (x) => !(x.year === yr && x.month === monthName && Number(x.day) === Number(dayNum) && x.type !== 'income' && x.category === catName)
+        );
+
+        cell.cats[catName] = 0;
+        saveJson(STORAGE_KEYS.LEDGER_BY_YEAR, state.ledgersByYear);
+        saveJson(STORAGE_KEYS.RECENT_OPS, state.recentOps);
+
+        renderMonthPills();
+        renderInputSummary();
+        renderRecentOps();
+        renderMonthTab();
+        renderAnalyticsTab();
+
+        const hasUrl = Boolean((state.settings.webhookUrl || '').trim());
+        if (!hasUrl) {
+          showToast(`Очищено локально: ${catName} (${monthName}, д.${dayNum})`, 'info');
+          return;
+        }
+
+        const deletePayload = {
+          action: 'delete',
+          id: `cell_${yr}_${monthName}_${dayNum}_${catName}_${Date.now()}`,
+          year: yr,
+          month: monthName,
+          day: Number(dayNum),
+          type: 'expense',
+          category: catName,
+          amount: Number(amount),
+          note: '',
+          parkingNote: ''
+        };
+
+        const res = await postOperationToSheet(deletePayload);
+        if (res.ok) {
+          updateSyncIndicators();
+          showToast(`Удалено из таблицы: ${Number(amount).toFixed(2)} € (${catName}, д.${dayNum})`, 'success');
+        } else {
+          state.queue.push(deletePayload);
+          saveJson(STORAGE_KEYS.QUEUE, state.queue);
+          updateSyncIndicators();
+          showToast(`Удаление в очереди (${res.reason})`, 'warn');
+        }
+      }
+
+      function attachTwoTapDelete(btn, onConfirmDelete) {
+        let armed = false;
+        let timer = null;
+        const defaultHtml = btn.innerHTML;
+        const defaultClass = btn.className;
+
+        btn.addEventListener('click', async (ev) => {
+          ev.stopPropagation();
+          if (!armed) {
+            armed = true;
+            btn.innerHTML = '<span>Удалить?</span>';
+            btn.className = 'px-2.5 h-8 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-extrabold shrink-0 transition shadow-sm';
+            timer = setTimeout(() => {
+              armed = false;
+              btn.innerHTML = defaultHtml;
+              btn.className = defaultClass;
+            }, 3500);
+            return;
+          }
+          clearTimeout(timer);
+          btn.disabled = true;
+          btn.innerHTML = '<span>...</span>';
+          await onConfirmDelete();
+        });
+      }
+
       function renderRecentOps() {
         const list = document.getElementById('recentOperationsList');
         document.getElementById('recentCountLabel').textContent = `${state.recentOps.length} операций`;
@@ -1412,7 +1749,7 @@ function jsonResponse(obj) {
         }
 
         list.innerHTML = '';
-        state.recentOps.slice(0, 15).forEach((op) => {
+        state.recentOps.slice(0, 30).forEach((op) => {
           const isInc = op.type === 'income';
           const catObj = state.categories.find((c) => c.name === op.category);
           const icon = isInc ? '💶' : (catObj ? catObj.emoji : '📦');
@@ -1435,10 +1772,19 @@ function jsonResponse(obj) {
                 ${(op.note || op.parkingNote) ? `<div class="text-[11px] text-slate-400 truncate mt-0.5">${escapeHtml([op.note, op.parkingNote].filter(Boolean).join(' • '))}</div>` : ''}
               </div>
             </div>
-            <div class="text-sm font-extrabold tabular-nums shrink-0 ${isInc ? 'text-emerald-400' : 'text-accent'}">
-              ${isInc ? '+' : '−'}${Number(op.amount).toFixed(2)} €
+            <div class="flex items-center gap-2 shrink-0">
+              <div class="text-sm font-extrabold tabular-nums ${isInc ? 'text-emerald-400' : 'text-accent'}">
+                ${isInc ? '+' : '−'}${Number(op.amount).toFixed(2)} €
+              </div>
+              <button type="button" data-del-op="${escapeHtml(op.id)}" title="Удалить запись" aria-label="Удалить запись" class="w-8 h-8 rounded-xl bg-appbg hover:bg-rose-950/70 border border-borderc hover:border-rose-500/40 text-slate-400 hover:text-rose-300 flex items-center justify-center shrink-0 transition">
+                <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                </svg>
+              </button>
             </div>
           `;
+          const delBtn = card.querySelector('[data-del-op]');
+          attachTwoTapDelete(delBtn, () => deleteOperationById(op.id));
           list.appendChild(card);
         });
       }
@@ -1542,11 +1888,14 @@ function jsonResponse(obj) {
         document.getElementById('drilldownSubtitle').textContent = `Всего: ${total.toFixed(2)} € • Операций/дней: ${entries.length}`;
 
         const body = document.getElementById('drilldownBody');
+        body.innerHTML = '';
         if (entries.length === 0) {
           body.innerHTML = `<div class="text-xs text-slate-400 text-center py-6">В месяце «${monthName}» по категории «${catName}» трат не было.</div>`;
         } else {
-          body.innerHTML = entries.map((e) => `
-            <div class="bg-appbg border border-borderc rounded-xl p-3 flex items-center justify-between gap-2">
+          entries.forEach((e) => {
+            const row = document.createElement('div');
+            row.className = 'bg-appbg border border-borderc rounded-xl p-3 flex items-center justify-between gap-2';
+            row.innerHTML = `
               <div class="min-w-0">
                 <div class="flex items-center gap-2">
                   <span class="text-xs font-extrabold text-white">День ${e.day}</span>
@@ -1554,9 +1903,22 @@ function jsonResponse(obj) {
                 </div>
                 ${(e.note || e.parking) ? `<div class="text-xs text-slate-300 mt-1 break-words">${escapeHtml([e.note, e.parking].filter(Boolean).join(' • '))}</div>` : '<div class="text-[11px] text-slate-500 mt-0.5">Без примечаний</div>'}
               </div>
-              <div class="text-sm font-extrabold text-accent tabular-nums shrink-0">${e.amount.toFixed(2)} €</div>
-            </div>
-          `).join('');
+              <div class="flex items-center gap-2 shrink-0">
+                <div class="text-sm font-extrabold text-accent tabular-nums">${e.amount.toFixed(2)} €</div>
+                <button type="button" title="Удалить сумму за день ${e.day}" aria-label="Удалить сумму" class="w-8 h-8 rounded-xl bg-card hover:bg-rose-950/70 border border-borderc hover:border-rose-500/40 text-slate-400 hover:text-rose-300 flex items-center justify-center shrink-0 transition">
+                  <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                  </svg>
+                </button>
+              </div>
+            `;
+            const delBtn = row.querySelector('button');
+            attachTwoTapDelete(delBtn, async () => {
+              await deleteCategoryDayCell(monthName, e.day, catName, e.amount);
+              openCategoryDrilldown(monthName, catName);
+            });
+            body.appendChild(row);
+          });
         }
         document.getElementById('drilldownModal').classList.remove('hidden');
       }
@@ -2048,8 +2410,10 @@ function jsonResponse(obj) {
           const res = await postOperationToSheet(item);
           if (res.ok) {
             sent++;
-            const op = state.recentOps.find((x) => x.id === item.id);
-            if (op) op.synced = true;
+            if (item.action !== 'delete') {
+              const op = state.recentOps.find((x) => x.id === item.id);
+              if (op) op.synced = true;
+            }
           } else {
             lastErr = res.reason;
             remaining.push(item);
