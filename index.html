@@ -1,7 +1,7 @@
 <!-- =========================================================================
-     ВЕРСИЯ: FIX v4.1 (Исправление дублирования месяцев и дат, восстановление
-     ссылок CDN для GitHub Pages, поддержка всех 12 месяцев Январь–Декабрь
-     и переключателя года для синхронизации с Google Таблицей)
+     ВЕРСИЯ: FIX v4.2 (Автоподключение Web App URL LIFE NITROXATA 2026,
+     автосинхронизация при запуске, защита от конкурентной записи LockService,
+     строгая проверка JSON-ответа от Apps Script и поддержка запятых в суммах)
      ========================================================================= -->
 <!DOCTYPE html>
 <html lang="ru" class="dark">
@@ -100,8 +100,8 @@
               </select>
             </div>
             <div class="flex items-center gap-1.5 text-[11px] text-slate-400 mt-0.5">
-              <span id="statusDot" class="w-2 h-2 rounded-full bg-slate-500 shrink-0"></span>
-              <span id="statusText" class="truncate">Локально (Янв - Дек 2026)</span>
+              <span id="statusDot" class="w-2 h-2 rounded-full bg-emerald-400 shrink-0"></span>
+              <span id="statusText" class="truncate">Google Таблица (2026)</span>
             </div>
           </div>
         </div>
@@ -368,10 +368,15 @@
           </div>
 
           <div>
-            <label for="webhookUrlInput" class="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
-              Google Apps Script Web App URL
-            </label>
-            <input id="webhookUrlInput" type="url" placeholder="https://script.google.com/macros/s/AKfycbzjsIyTTR7PdalwhBSaSCzAH6AN-sbjlYkaocoH5tovPqX-_oOAFVpr7N_5GFdcNVE/exec" class="w-full bg-appbg text-white placeholder-slate-600 text-sm rounded-xl px-3.5 py-3 border border-borderc focus:border-emerald-400 focus:outline-none" />
+            <div class="flex items-center justify-between mb-1.5">
+              <label for="webhookUrlInput" class="block text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                Google Apps Script Web App URL
+              </label>
+              <button type="button" id="restoreDefaultUrlBtn" class="text-[11px] font-bold text-emerald-400 hover:underline">
+                Вставить штатный URL
+              </button>
+            </div>
+            <input id="webhookUrlInput" type="url" placeholder="https://script.google.com/macros/s/.../exec" class="w-full bg-appbg text-white placeholder-slate-600 text-sm rounded-xl px-3.5 py-3 border border-borderc focus:border-emerald-400 focus:outline-none" />
           </div>
 
           <div class="flex items-center justify-between bg-appbg border border-borderc rounded-xl p-3">
@@ -403,13 +408,13 @@
 
         <div class="bg-card border border-borderc rounded-2xl p-4 space-y-2.5">
           <div class="flex items-center justify-between gap-2">
-            <h3 class="text-xs font-extrabold uppercase tracking-wider text-emerald-400">Код Google Apps Script (12 месяцев)</h3>
+            <h3 class="text-xs font-extrabold uppercase tracking-wider text-emerald-400">Код Google Apps Script (12 месяцев + Lock)</h3>
             <button id="copyScriptBtn" type="button" class="py-1.5 px-3 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 text-xs font-bold transition">
               Скопировать код
             </button>
           </div>
           <p class="text-[11px] text-slate-400 leading-relaxed">
-            Код обновляется автоматически под ваш текущий список категорий и поддерживает все 12 листов (<span class="text-slate-200">Январь – Декабрь</span>).
+            Код обновляется автоматически под ваш текущий список категорий и поддерживает все 12 листов (<span class="text-slate-200">Январь – Декабрь</span>). После вставки в <span class="text-slate-200">Расширения → Apps Script</span> нажмите <span class="text-emerald-300">Развернуть → Новое развертывание (Веб-приложение, доступ: Все)</span>.
           </p>
           <pre id="appsScriptSnippet" class="text-[11px] bg-appbg text-emerald-200/90 p-3 rounded-xl border border-borderc overflow-x-auto leading-snug select-all max-h-72"></pre>
         </div>
@@ -520,6 +525,8 @@
       // =========================================================================
       // 1. SCHEMA & DYNAMIC CATEGORIES CONFIG (12 MONTHS + MULTI-YEAR)
       // =========================================================================
+      const DEFAULT_WEBHOOK_URL = 'https://script.google.com/macros/s/AKfycbzjsIyTTR7PdalwhBSaSCzAH6AN-sbjlYkaocoH5tovPqX-_oOAFVpr7N_5GFdcNVE/exec';
+
       const STORAGE_KEYS = {
         LEDGER_BY_YEAR: 'nitroxata_ledger_by_year_v4',
         CATEGORIES: 'nitroxata_2026_categories_v4',
@@ -848,6 +855,15 @@
 
       const defaultMonthName = TRACKED_MONTHS[new Date().getMonth()] || 'Декабрь';
 
+      const loadedSettings = loadJson(STORAGE_KEYS.SETTINGS, {
+        webhookUrl: DEFAULT_WEBHOOK_URL,
+        autoSync: true
+      });
+      if (!loadedSettings.webhookUrl || !String(loadedSettings.webhookUrl).trim()) {
+        loadedSettings.webhookUrl = DEFAULT_WEBHOOK_URL;
+        saveJson(STORAGE_KEYS.SETTINGS, loadedSettings);
+      }
+
       const state = {
         activeTab: 'input',
         activeYear: localStorage.getItem(STORAGE_KEYS.ACTIVE_YEAR) || '2026',
@@ -856,16 +872,14 @@
         categories: initialCategories,
         selectedCategory: 'Продукты',
         selectedModalColor: COLOR_PALETTE[0],
+        lastSyncTime: null,
         ledgersByYear: loadJson(STORAGE_KEYS.LEDGER_BY_YEAR, null) || {
           '2026': buildSeedLedger2026(initialCategories),
           '2027': createEmptyYearLedger(initialCategories)
         },
         recentOps: loadJson(STORAGE_KEYS.RECENT_OPS, []),
         queue: loadJson(STORAGE_KEYS.QUEUE, []),
-        settings: loadJson(STORAGE_KEYS.SETTINGS, {
-          webhookUrl: '',
-          autoSync: true
-        })
+        settings: loadedSettings
       };
 
       function getCurrentYearLedger() {
@@ -908,6 +922,12 @@
       // =========================================================================
       // 4. CALCULATIONS & HELPERS
       // =========================================================================
+      function parseAmountValue(raw) {
+        if (typeof raw === 'number') return raw;
+        const cleaned = String(raw ?? '').trim().replace(/\s+/g, '').replace(',', '.');
+        return parseFloat(cleaned);
+      }
+
       function getDayExpenseSum(dayObj) {
         if (!dayObj || !dayObj.cats) return 0;
         return Object.values(dayObj.cats).reduce((sum, v) => sum + (Number(v) || 0), 0);
@@ -1016,7 +1036,7 @@
           el.style.opacity = '0';
           el.style.transform = 'translateY(6px)';
           setTimeout(() => el.remove(), 250);
-        }, 2800);
+        }, 3200);
       }
 
       function copyText(text) {
@@ -1041,7 +1061,7 @@
       }
 
       // =========================================================================
-      // 5. DYNAMIC APPS SCRIPT GENERATOR (ALL 12 MONTHS: Январь - Декабрь)
+      // 5. DYNAMIC APPS SCRIPT GENERATOR (ALL 12 MONTHS + LOCKSERVICE)
       // =========================================================================
       function generateDynamicAppsScript() {
         const catNamesJson = JSON.stringify(state.categories.map((c) => c.name));
@@ -1049,14 +1069,26 @@
 const APP_CATEGORIES = ${catNamesJson};
 
 function doPost(e) {
+  const lock = LockService.getScriptLock();
+  lock.tryLock(10000);
   try {
-    const data = JSON.parse(e.postData.contents);
-    if (data.action === 'ping') {
-      return jsonResponse({ ok: true, message: 'LIFE NITROXATA подключен' });
+    const rawBody = (e && e.postData && e.postData.contents) ? e.postData.contents : '{}';
+    const data = JSON.parse(rawBody);
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    if (!ss) {
+      return jsonResponse({ ok: false, error: 'Скрипт должен быть привязан к таблице LIFE NITROXATA 2026' });
     }
 
-    const ss = SpreadsheetApp.getActiveSpreadsheet();
-    const monthName = data.month || 'Декабрь';
+    if (data.action === 'ping') {
+      return jsonResponse({ ok: true, message: 'Подключено: ' + ss.getName() });
+    }
+
+    const ssName = ss.getName();
+    if (data.year && ssName.indexOf('2026') !== -1 && String(data.year) !== '2026') {
+      return jsonResponse({ ok: false, error: 'Эта таблица только за 2026 год (выбран ' + data.year + ')' });
+    }
+
+    const monthName = String(data.month || 'Декабрь').trim();
     const sheet = ss.getSheetByName(monthName);
     if (!sheet) {
       return jsonResponse({ ok: false, error: 'Лист не найден: ' + monthName });
@@ -1064,13 +1096,13 @@ function doPost(e) {
 
     const day = Number(data.day || 1);
     const targetRow = findDayRow(sheet, day);
-    const amount = Number(data.amount || 0);
+    const amount = parseNumericCell(data.amount);
 
     if (data.type === 'income') {
       const incCol = findHeaderCol(sheet, 'Доход') || 19;
       const incCell = sheet.getRange(targetRow, incCol);
-      const curInc = Number(incCell.getValue()) || 0;
-      incCell.setValue(Number((curInc + amount).toFixed(2)));
+      const curInc = parseNumericCell(incCell.getValue());
+      incCell.setValue(Math.round((curInc + amount) * 100) / 100);
 
       if (data.note) {
         const noteCol = findHeaderCol(sheet, '*') || (incCol + 1);
@@ -1080,8 +1112,8 @@ function doPost(e) {
       const catName = String(data.category || 'Прочее').trim();
       const catCol = ensureCategoryColumn(sheet, catName);
       const catCell = sheet.getRange(targetRow, catCol);
-      const curVal = Number(catCell.getValue()) || 0;
-      catCell.setValue(Number((curVal + amount).toFixed(2)));
+      const curVal = parseNumericCell(catCell.getValue());
+      catCell.setValue(Math.round((curVal + amount) * 100) / 100);
 
       if (data.note) {
         const remCol = findHeaderCol(sheet, 'Примечания');
@@ -1095,15 +1127,21 @@ function doPost(e) {
     }
 
     recalcSheetFormulas(sheet);
-    return jsonResponse({ ok: true, month: monthName, day: day, row: targetRow });
+    SpreadsheetApp.flush();
+    return jsonResponse({ ok: true, month: monthName, day: day, row: targetRow, added: amount });
   } catch (err) {
     return jsonResponse({ ok: false, error: err.message });
+  } finally {
+    lock.releaseLock();
   }
 }
 
 function doGet(e) {
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
+    if (!ss) {
+      return jsonResponse({ ok: false, error: 'Скрипт не привязан к таблице' });
+    }
     const result = {};
 
     SHEET_MONTHS.forEach(function (monthName) {
@@ -1129,13 +1167,13 @@ function doGet(e) {
           const cats = {};
           for (let c = 1; c <= maxCatIdx; c++) {
             const hName = headers[c];
-            if (hName) cats[hName] = Number(row[c]) || 0;
+            if (hName) cats[hName] = parseNumericCell(row[c]);
           }
           days[dayNum] = {
             cats: cats,
             note: remIdx >= 0 ? String(row[remIdx] || '').trim() : '',
             parking: parkIdx >= 0 ? String(row[parkIdx] || '').trim() : '',
-            income: incIdx >= 0 ? (Number(row[incIdx]) || 0) : 0,
+            income: incIdx >= 0 ? parseNumericCell(row[incIdx]) : 0,
             incomeNote: incNoteIdx >= 0 ? String(row[incNoteIdx] || '').trim() : ''
           };
         }
@@ -1143,10 +1181,21 @@ function doGet(e) {
       result[monthName] = days;
     });
 
-    return jsonResponse({ ok: true, months: result });
+    return jsonResponse({ ok: true, spreadsheet: ss.getName(), months: result });
   } catch (err) {
     return jsonResponse({ ok: false, error: err.message });
   }
+}
+
+function parseNumericCell(val) {
+  if (typeof val === 'number') return isNaN(val) ? 0 : val;
+  const s = String(val || '').trim().replace(/\\s+/g, '').replace(',', '.');
+  if (!s) return 0;
+  if (/^[0-9.+\\-]+$/.test(s) && s.indexOf('+') > 0) {
+    return s.split('+').reduce(function (acc, part) { return acc + (parseFloat(part) || 0); }, 0);
+  }
+  const n = parseFloat(s);
+  return isNaN(n) ? 0 : n;
 }
 
 function findHeaderCol(sheet, headerName) {
@@ -1167,7 +1216,7 @@ function ensureCategoryColumn(sheet, catName) {
   const headerCell = sheet.getRange(1, tratyCol);
   headerCell.setValue(catName);
   headerCell.setFontWeight('bold');
-  sheet.getRange(2, tratyCol, 32, 1).setNumberFormat('0.00');
+  sheet.getRange(2, tratyCol, 31, 1).setNumberFormat('0.00');
   return tratyCol;
 }
 
@@ -1937,7 +1986,9 @@ function jsonResponse(obj) {
           txt.textContent = `Ожидает отправки: ${qLen}`;
         } else {
           dot.className = 'w-2 h-2 rounded-full bg-emerald-400 shrink-0';
-          txt.textContent = `Google Таблица (${state.activeYear})`;
+          txt.textContent = state.lastSyncTime
+            ? `Синхр. (${state.activeYear}) • ${state.lastSyncTime}`
+            : `Google Таблица (${state.activeYear})`;
         }
       }
 
@@ -1951,34 +2002,47 @@ function jsonResponse(obj) {
         try {
           const res = await fetch(url, {
             method: 'POST',
+            redirect: 'follow',
             headers: { 'Content-Type': 'text/plain;charset=utf-8' },
             body: JSON.stringify(op)
           });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
           const raw = await res.text();
+          let parsed = null;
           try {
-            const parsed = JSON.parse(raw);
-            if (parsed && parsed.ok === false) throw new Error(parsed.error || 'Script error');
-          } catch (_) {}
-          return { ok: true };
+            parsed = JSON.parse(raw);
+          } catch (_) {
+            throw new Error('Ответ не JSON (проверьте доступ «Все» в Apps Script)');
+          }
+
+          if (!parsed || parsed.ok !== true) {
+            throw new Error((parsed && parsed.error) || 'Ошибка выполнения скрипта');
+          }
+
+          const now = new Date();
+          state.lastSyncTime = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+          return { ok: true, data: parsed };
         } catch (err) {
           return { ok: false, reason: err.message || 'network_error' };
         }
       }
 
-      async function flushQueue() {
+      async function flushQueue(opts = {}) {
+        const silent = Boolean(opts.silent);
         const url = (state.settings.webhookUrl || '').trim();
         if (!url) {
-          showToast('Укажите Web App URL во вкладке «Таблица»', 'warn');
+          if (!silent) showToast('Укажите Web App URL во вкладке «Таблица»', 'warn');
           return;
         }
         if (state.queue.length === 0) {
-          showToast('Очередь отправки пуста', 'info');
+          if (!silent) showToast('Очередь отправки пуста', 'info');
           return;
         }
 
         const remaining = [];
         let sent = 0;
+        let lastErr = '';
 
         for (const item of state.queue) {
           const res = await postOperationToSheet(item);
@@ -1987,6 +2051,7 @@ function jsonResponse(obj) {
             const op = state.recentOps.find((x) => x.id === item.id);
             if (op) op.synced = true;
           } else {
+            lastErr = res.reason;
             remaining.push(item);
           }
         }
@@ -1998,26 +2063,39 @@ function jsonResponse(obj) {
         renderRecentOps();
 
         if (sent > 0) showToast(`Прибавлено в таблицу: ${sent} зап.`, 'success');
-        if (remaining.length > 0) showToast(`Не отправлено: ${remaining.length}`, 'warn');
+        if (remaining.length > 0 && !silent) showToast(`Не отправлено (${remaining.length}): ${lastErr}`, 'warn');
       }
 
-      async function pullFromGoogleSheets() {
+      async function pullFromGoogleSheets(opts = {}) {
+        const silent = Boolean(opts.silent);
         const url = (state.settings.webhookUrl || '').trim();
         if (!url) {
-          showToast('Сначала вставьте Web App URL во вкладке «Таблица»', 'warn');
-          switchTab('sync');
+          if (!silent) {
+            showToast('Сначала вставьте Web App URL во вкладке «Таблица»', 'warn');
+            switchTab('sync');
+          }
           return;
         }
 
         const spinner = document.getElementById('pullSpinner');
         spinner.classList.add('animate-spin');
-        showToast('Загрузка актуальных данных из Google Таблицы...', 'info');
+        if (!silent) showToast('Загрузка актуальных данных из Google Таблицы...', 'info');
 
         try {
           const sep = url.includes('?') ? '&' : '?';
-          const res = await fetch(`${url}${sep}t=${Date.now()}`, { method: 'GET' });
+          const res = await fetch(`${url}${sep}t=${Date.now()}`, {
+            method: 'GET',
+            redirect: 'follow'
+          });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          const data = await res.json();
+
+          const raw = await res.text();
+          let data = null;
+          try {
+            data = JSON.parse(raw);
+          } catch (_) {
+            throw new Error('Скрипт вернул HTML вместо JSON (проверьте доступ «Все»)');
+          }
 
           if (!data || !data.ok || !data.months) {
             throw new Error((data && data.error) || 'Некорректный ответ скрипта');
@@ -2057,6 +2135,9 @@ function jsonResponse(obj) {
             }
           });
 
+          const now = new Date();
+          state.lastSyncTime = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+
           saveJson(STORAGE_KEYS.CATEGORIES, state.categories);
           saveJson(STORAGE_KEYS.LEDGER_BY_YEAR, state.ledgersByYear);
           renderMonthPills();
@@ -2066,9 +2147,10 @@ function jsonResponse(obj) {
           renderInputSummary();
           renderMonthTab();
           renderAnalyticsTab();
-          showToast('Данные из Google Таблицы успешно загружены!', 'success');
+          updateSyncIndicators();
+          if (!silent) showToast('Данные из Google Таблицы успешно загружены!', 'success');
         } catch (err) {
-          showToast(`Ошибка загрузки (GET): ${err.message}`, 'error');
+          if (!silent) showToast(`Ошибка загрузки (GET): ${err.message}`, 'error');
         } finally {
           spinner.classList.remove('animate-spin');
         }
@@ -2107,7 +2189,7 @@ function jsonResponse(obj) {
           setActiveYear(e.target.value);
         });
 
-        document.getElementById('pullFromSheetBtn').addEventListener('click', pullFromGoogleSheets);
+        document.getElementById('pullFromSheetBtn').addEventListener('click', () => pullFromGoogleSheets({ silent: false }));
 
         document.getElementById('openCategoryModalQuickBtn').addEventListener('click', () => {
           switchTab('sync');
@@ -2124,8 +2206,8 @@ function jsonResponse(obj) {
 
         document.querySelectorAll('.quick-amt').forEach((btn) => {
           btn.addEventListener('click', () => {
-            const add = parseFloat(btn.dataset.quickAdd) || 0;
-            const cur = parseFloat(document.getElementById('amountInput').value) || 0;
+            const add = parseAmountValue(btn.dataset.quickAdd) || 0;
+            const cur = parseAmountValue(document.getElementById('amountInput').value) || 0;
             document.getElementById('amountInput').value = (cur + add).toFixed(2);
           });
         });
@@ -2142,7 +2224,7 @@ function jsonResponse(obj) {
         document.getElementById('quickEntryForm').addEventListener('submit', async (e) => {
           e.preventDefault();
           const amtInput = document.getElementById('amountInput');
-          const amount = parseFloat(amtInput.value);
+          const amount = parseAmountValue(amtInput.value);
           if (Number.isNaN(amount) || amount <= 0) {
             showToast('Введите сумму больше 0.00 €', 'error');
             amtInput.focus();
@@ -2190,8 +2272,6 @@ function jsonResponse(obj) {
           renderInputSummary();
           renderRecentOps();
 
-          showToast(`+${op.amount.toFixed(2)} € добавлено (${month}, д.${day})`, 'success');
-
           const hasUrl = Boolean((state.settings.webhookUrl || '').trim());
           if (hasUrl && state.settings.autoSync) {
             const res = await postOperationToSheet(op);
@@ -2200,17 +2280,20 @@ function jsonResponse(obj) {
               saveJson(STORAGE_KEYS.RECENT_OPS, state.recentOps);
               renderRecentOps();
               updateSyncIndicators();
-              showToast('Суммировано в Google Таблице!', 'success');
+              showToast(`+${op.amount.toFixed(2)} € записано в таблицу (${month}, д.${day})`, 'success');
             } else {
               state.queue.push(op);
               saveJson(STORAGE_KEYS.QUEUE, state.queue);
               updateSyncIndicators();
-              showToast('Офлайн: добавлено в очередь отправки', 'warn');
+              showToast(`В очереди (${res.reason})`, 'warn');
             }
           } else if (hasUrl) {
             state.queue.push(op);
             saveJson(STORAGE_KEYS.QUEUE, state.queue);
             updateSyncIndicators();
+            showToast(`+${op.amount.toFixed(2)} € добавлено в очередь (${month}, д.${day})`, 'info');
+          } else {
+            showToast(`+${op.amount.toFixed(2)} € сохранено локально (${month}, д.${day})`, 'success');
           }
         });
 
@@ -2370,8 +2453,18 @@ function jsonResponse(obj) {
           if (e.target.id === 'drilldownModal') document.getElementById('drilldownModal').classList.add('hidden');
         });
 
+        document.getElementById('restoreDefaultUrlBtn').addEventListener('click', () => {
+          document.getElementById('webhookUrlInput').value = DEFAULT_WEBHOOK_URL;
+          state.settings.webhookUrl = DEFAULT_WEBHOOK_URL;
+          saveJson(STORAGE_KEYS.SETTINGS, state.settings);
+          updateSyncIndicators();
+          showToast('Штатный URL восстановлен', 'success');
+        });
+
         document.getElementById('saveUrlBtn').addEventListener('click', () => {
-          state.settings.webhookUrl = document.getElementById('webhookUrlInput').value.trim();
+          const val = document.getElementById('webhookUrlInput').value.trim() || DEFAULT_WEBHOOK_URL;
+          document.getElementById('webhookUrlInput').value = val;
+          state.settings.webhookUrl = val;
           state.settings.autoSync = document.getElementById('autoSyncToggle').checked;
           saveJson(STORAGE_KEYS.SETTINGS, state.settings);
           updateSyncIndicators();
@@ -2379,21 +2472,18 @@ function jsonResponse(obj) {
         });
 
         document.getElementById('testPingBtn').addEventListener('click', async () => {
-          const url = document.getElementById('webhookUrlInput').value.trim();
-          if (!url) {
-            showToast('Введите Web App URL перед проверкой', 'warn');
-            return;
-          }
+          const url = document.getElementById('webhookUrlInput').value.trim() || DEFAULT_WEBHOOK_URL;
+          document.getElementById('webhookUrlInput').value = url;
           state.settings.webhookUrl = url;
           saveJson(STORAGE_KEYS.SETTINGS, state.settings);
           showToast('Проверка соединения...', 'info');
           const res = await postOperationToSheet({ action: 'ping' });
-          if (res.ok) showToast('Соединение с таблицей успешно!', 'success');
+          if (res.ok) showToast((res.data && res.data.message) || 'Соединение с таблицей успешно!', 'success');
           else showToast(`Ошибка: ${res.reason}`, 'error');
         });
 
-        document.getElementById('syncPullBtn').addEventListener('click', pullFromGoogleSheets);
-        document.getElementById('syncPushQueueBtn').addEventListener('click', flushQueue);
+        document.getElementById('syncPullBtn').addEventListener('click', () => pullFromGoogleSheets({ silent: false }));
+        document.getElementById('syncPushQueueBtn').addEventListener('click', () => flushQueue({ silent: false }));
 
         document.getElementById('copyScriptBtn').addEventListener('click', () => {
           const code = document.getElementById('appsScriptSnippet').textContent;
@@ -2424,14 +2514,14 @@ function jsonResponse(obj) {
         });
 
         window.addEventListener('online', () => {
-          if (state.queue.length > 0 && state.settings.webhookUrl) flushQueue();
+          if (state.queue.length > 0 && state.settings.webhookUrl) flushQueue({ silent: true });
         });
       }
 
       // =========================================================================
-      // 10. INITIALIZATION (SAFE AGAINST DUPLICATE OPTIONS)
+      // 10. INITIALIZATION (SAFE AGAINST DUPLICATE OPTIONS + AUTO-SYNC ON LOAD)
       // =========================================================================
-      function init() {
+      async function init() {
         getCurrentYearLedger();
 
         const ySel = document.getElementById('yearSelect');
@@ -2470,7 +2560,7 @@ function jsonResponse(obj) {
           emojiBar.appendChild(btn);
         });
 
-        document.getElementById('webhookUrlInput').value = state.settings.webhookUrl || '';
+        document.getElementById('webhookUrlInput').value = state.settings.webhookUrl || DEFAULT_WEBHOOK_URL;
         document.getElementById('autoSyncToggle').checked = Boolean(state.settings.autoSync);
 
         renderMonthPills();
@@ -2481,6 +2571,13 @@ function jsonResponse(obj) {
         renderAppsScriptSnippet();
         updateSyncIndicators();
         bindEvents();
+
+        if (state.settings.webhookUrl) {
+          if (state.queue.length > 0) {
+            await flushQueue({ silent: true });
+          }
+          await pullFromGoogleSheets({ silent: true });
+        }
       }
 
       if (document.readyState === 'loading') {
